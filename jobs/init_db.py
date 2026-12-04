@@ -4,7 +4,8 @@ from pathlib import Path
 
 from jobs.common.db import connect
 
-SCHEMA_DIR = Path("sql/schema")
+# Relative to this file, not to the current folder: works from anywhere.
+SCHEMA_DIR = Path(__file__).resolve().parents[1] / "sql" / "schema"
 
 
 def schema_files(schema_dir: Path = SCHEMA_DIR) -> list[Path]:
@@ -20,7 +21,7 @@ def main() -> None:
         for path in files:
             # Without query parameters, psycopg accepts several statements.
             conn.execute(path.read_text(encoding="utf-8"))
-            print(f"Ran {path.as_posix()}")
+            print(f"Ran {path.name}")
     print(f"Committed {len(files)} schema files")
 
 
