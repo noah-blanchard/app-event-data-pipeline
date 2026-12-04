@@ -24,6 +24,7 @@ Built as a compact, reproducible example of a production-style ETL: layered stor
 - [Data quality checks](#data-quality-checks)
 - [Design choices](#design-choices)
 - [Example queries](#example-queries)
+- [Results](#results)
 - [Project structure](#project-structure)
 - [Configuration](#configuration)
 - [Testing](#testing)
@@ -80,13 +81,16 @@ git clone https://github.com/noah-blanchard/app-event-data-pipeline.git
 cd app-event-data-pipeline
 cp .env.example .env
 
-# Start PostgreSQL and the Spark runner
-docker compose up -d
+# Build the Spark runner image and start PostgreSQL
+docker compose build
+docker compose up -d postgres
 
-# Generate 7 days of synthetic events (~1M rows), then run the full pipeline
-docker compose run --rm pipeline make generate DAYS=7
+# Generate 8 days of synthetic events (~1.2M rows), then run the full pipeline
+docker compose run --rm pipeline make generate
 docker compose run --rm pipeline make run-all
 ```
+
+`make generate` starts on 2026-10-14 by default: the generator is seeded, so everyone gets the same sample data and the numbers in [Results](#results). Change it with `make generate START_DATE=2026-11-01 DAYS=3`. Run `docker compose run --rm pipeline make help` for every target.
 
 Run a single day (the pipeline is idempotent, re-running a date replaces it):
 
@@ -139,9 +143,15 @@ Produces realistic mobile app usage events as JSON lines, one folder per day.
 
 Computes daily business metrics and loads them into PostgreSQL (see [Data model](#data-model)).
 
+### 3b. Load (`jobs/load_silver.py`)
+
+Copies the rebuilt silver partitions and the quarantined rows into PostgreSQL, through a staging table and one `DELETE` + `INSERT` transaction.
+
 ### 4. Check (`quality/`)
 
-Runs the quality rules on the freshly loaded partition, stores every result in `quality.check_results` and sends an alert if a rule fails.
+Runs the quality rules on the freshly loaded partition, stores every result in `quality.check_results` and sends an alert if a rule fails (`quality/alerting.py`).
+
+How the steps fit together: [`docs/architecture.md`](docs/architecture.md).
 
 ---
 
@@ -194,20 +204,22 @@ Every check runs on the partition just loaded. Results are persisted, so data qu
 | Check | Rule | Severity |
 |---|---|---|
 | **Freshness** | The partition for the run date exists and is not empty | critical |
-| **Volume anomaly** | Row count within ±30% of the trailing 7-day average | warning |
-| **Null rate** | `null(column) / rows` below threshold for each required column | critical |
-| **Duplicates** | No duplicate `event_id` in silver | critical |
-| **Rejection rate** | Rejected events below 5% of the raw batch | warning |
+| **Volume anomaly** | Row count within ±30% of the trailing 7-day median (skipped with less than 3 days of history) | warning |
+| **Null rate** | `null(column) / rows` at most 5% for the nullable columns `os_version` and `country` (required columns are already `NOT NULL`) | critical |
+| **Duplicates** | No `event_id` of the day appears twice in silver, even under two dates | critical |
+| **Rejection rate** | Rejected events at most 5% of the batch | warning |
 | **Referential sanity** | `duration_ms >= 0`, `event_ts <= ingested_ts` | critical |
 | **Gold reconciliation** | Sum of sessions in `gold.app_usage_daily` equals the count in silver | critical |
 
-Thresholds live in [`quality/rules.yaml`](quality/rules.yaml). A failed **critical** check marks the run as failed and sends an alert; a failed **warning** sends an alert only.
+Thresholds live in [`quality/rules.toml`](quality/rules.toml). TOML rather than YAML: Python reads it with the standard library, so no extra dependency. A failed **critical** check makes the run exit with code 1 and sends an alert; a failed **warning** sends an alert only. Alerts are always logged, and also posted to `ALERT_WEBHOOK_URL` (Discord or Slack) when it is set.
+
+The median rather than the average: the first loaded day only holds the late events of the previous batch (about 3,000 rows instead of 147,000), and an average would raise false alerts for a week.
 
 Example alert:
 
 ```
 [warning] volume_anomaly on 2026-10-20
-rows=612,430  expected=871,200 ± 30%  (trailing 7-day avg)
+observed=612,430  expected=871,200 ± 30% (trailing 7-day median)
 ```
 
 ---
@@ -279,7 +291,36 @@ JOIN cohort c USING (user_id)
 WHERE e.event_date = DATE '2026-10-21';
 ```
 
-More in [`sql/`](sql/).
+More in [`sql/analysis/`](sql/analysis/).
+
+---
+
+## Results
+
+Measured on the default sample (`make generate`, then `make run-all`): 8 batches from 2026-10-14 to 2026-10-21, 20,000 users, 2% injected defects. The full run takes about 7 minutes on a laptop-class machine.
+
+**Volumes**
+
+| | Rows |
+|---|---|
+| Bronze lines (8 batches) | 1,212,137 |
+| Rejected to `silver.rejected_events` | 24,548 (2.0%) |
+| Duplicate copies removed | 11,848 (1.0%) |
+| Valid events in `silver.events` | 1,175,741 |
+
+The counts reconcile exactly: 1,175,741 + 24,548 + 11,848 = 1,212,137. Counted independently, bronze holds 12,085 duplicate copies: the 11,848 removed, plus 237 copies of invalid rows, which the quarantine keeps as delivered. 2026-10-13 holds only the 2,973 late events delivered with the first batch, and 2026-10-21 is 2% short because its late events would arrive in a batch that was not generated.
+
+**Rejections by reason**: `future_timestamp` 6,989, `malformed_timestamp` 6,957, `negative_duration` 3,636, `null_<field>` 6,966 in total, spread evenly over the six required fields.
+
+**Quality checks**: 56 of 56 passed (7 checks × 8 days). Running the checks on a day with no data (`make check DATE=2026-10-25`) fails `freshness` (critical) and `volume_anomaly` (warning), sends one alert and exits with code 1.
+
+**Idempotency**: re-running 2026-10-18 leaves every row count and an MD5 hash of the gold tables unchanged.
+
+**Business metrics** (2026-10-21)
+
+- DAU around 19,990 of 20,000 users: the generator picks users uniformly, so nearly everyone is active every day and D7 retention is close to 100%. Real data would show churn.
+- Top app `com.example.app01`: 199 hours of usage, 2,994 sessions. App popularity follows the generator's 1/rank law (app02 ≈ half of app01).
+- Crash rate 3.1% to 3.6% per active user for every device model: the generator gives every model the same crash probability.
 
 ---
 
@@ -289,7 +330,7 @@ More in [`sql/`](sql/).
 app-event-data-pipeline/
 ├── docker-compose.yml          # PostgreSQL 18 + Spark runner
 ├── Dockerfile                  # Python 3.12, PySpark 4.1, Java 17
-├── Makefile                    # generate, run, run-all, check, test
+├── Makefile                    # generate, run, run-all, check, test, lint
 ├── pyproject.toml              # project metadata and dependencies
 ├── uv.lock                     # exact dependency versions (committed)
 ├── .python-version             # pinned Python version
@@ -298,10 +339,12 @@ app-event-data-pipeline/
 │   └── generate_events.py      # synthetic events + injected defects
 ├── jobs/
 │   ├── bronze_to_silver.py     # schema, validation, dedupe, quarantine
+│   ├── load_silver.py          # silver Parquet -> PostgreSQL
 │   ├── silver_to_gold.py       # daily aggregates
-│   └── common/                 # Spark session, schemas, config
+│   ├── init_db.py              # runs sql/schema
+│   └── common/                 # Spark session, schemas, DB, CLI, loads
 ├── quality/
-│   ├── rules.yaml              # thresholds
+│   ├── rules.toml              # thresholds
 │   ├── checks.py               # check runner
 │   └── alerting.py             # webhook notifications
 ├── sql/
@@ -334,22 +377,25 @@ All settings come from environment variables (see `.env.example`).
 ## Testing
 
 ```bash
-# In Docker (full suite, including Spark tests)
+# In Docker (full suite, including Spark and end-to-end tests)
 docker compose run --rm pipeline make test
 
-# Locally (generator and pure-Python tests)
+# Locally (generator and alerting tests; the warehouse tests also run if
+# PostgreSQL is up: docker compose up -d postgres)
 uv run pytest
 ```
 
-- Unit tests on transformations using small in-memory Spark DataFrames: deduplication, timestamp parsing, rejection reasons
-- Tests on each quality rule with passing and failing fixtures
-- End-to-end test: generate one day, run the pipeline, assert gold totals reconcile with silver
+Tests that need what the machine lacks are skipped, not failed: Spark tests without Java, warehouse tests without a reachable PostgreSQL, the end-to-end test without the JDBC driver. CI provides all three.
+
+- Unit tests on transformations using small in-memory Spark DataFrames: deduplication, timestamp parsing, rejection reasons, gold aggregations
+- Tests on each quality rule with passing and failing fixtures, in a separate `<POSTGRES_DB>_test` database
+- End-to-end test: generate 3 small batches, run every step, assert that PostgreSQL matches the Parquet files, that gold reconciles with silver, that critical checks pass and that re-running a day changes nothing
 
 ---
 
 ## Roadmap
 
-- [ ] v1 (in progress): generator, PySpark bronze → silver → gold, PostgreSQL warehouse, quality checks, alerting, Docker Compose
+- [x] v1: generator, PySpark bronze → silver → gold, PostgreSQL warehouse, quality checks, alerting, Docker Compose
 - [ ] v2: replace the Parquet folders with **Apache Iceberg** tables on **MinIO** (S3-compatible), using time travel and schema evolution
 - [ ] v2: schedule daily runs and backfills with **Apache Airflow**
 - [ ] v3: streaming ingestion with **Kafka** and **Flink** for near real-time metrics
