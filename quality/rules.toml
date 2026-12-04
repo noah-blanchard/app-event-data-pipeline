@@ -1,0 +1,44 @@
+# Thresholds of the data quality checks (quality/checks.py).
+# TOML, not YAML: Python reads it with the standard library (tomllib), so
+# there is no extra dependency, and it is the format of pyproject.toml.
+#
+# severity: a failed "critical" check marks the run as failed and sends an
+# alert; a failed "warning" only sends an alert.
+
+# The partition of the run date exists and is not empty.
+[freshness]
+severity = "critical"
+
+# Row count close to the usual daily volume.
+[volume_anomaly]
+severity = "warning"
+# Allowed deviation from the trailing median, as a share (0.30 = ±30%).
+tolerance = 0.30
+trailing_days = 7
+# Below this many days of history, a median means nothing: the check passes.
+min_history_days = 3
+
+# Nullable columns that should still be filled most of the time: a spike of
+# nulls means a client or an upstream system broke. Required columns cannot
+# be null at all: the table constraints already refuse them.
+[null_rate]
+severity = "critical"
+columns = ["os_version", "country"]
+max_rate = 0.05
+
+# No event_id loaded twice, on the run date or across dates.
+[duplicates]
+severity = "critical"
+
+# Share of the raw batch sent to quarantine.
+[rejection_rate]
+severity = "warning"
+max_rate = 0.05
+
+# Values that cannot be true: negative durations, events after ingestion.
+[referential_sanity]
+severity = "critical"
+
+# Gold is computed from silver: the sessions of a day must match.
+[gold_reconciliation]
+severity = "critical"
