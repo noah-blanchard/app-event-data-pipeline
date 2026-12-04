@@ -7,6 +7,11 @@ services:
       - .:/app
     ports:
       - "4040:4040" # Spark UI
+    # Every setting of .env (generator volume, LOOKBACK_DAYS, webhook...),
+    # if the file exists. The values under environment: take precedence.
+    env_file:
+      - path: .env
+        required: false
     # Inside the compose network, a service is reachable by its name.
     environment:
       POSTGRES_HOST: postgres
