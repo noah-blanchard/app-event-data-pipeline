@@ -161,7 +161,8 @@ def run(spark: SparkSession, run_date: date, lookback_days: int) -> None:
     in_window = F.col("batch_date").between(window_start, last_batch)
     # Used twice (silver and quarantine): keep it in memory instead of
     # reading and parsing the JSON files again.
-    df = add_rejection_reason(parse_event_ts(read_bronze(spark).filter(in_window)))
+    bronze = read_bronze(spark, BRONZE_DIR).filter(in_window)
+    df = add_rejection_reason(parse_event_ts(bronze))
     df.cache()
 
     # Late events of days before the window would overwrite complete
