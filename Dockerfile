@@ -1,9 +1,9 @@
-# Pipeline runner: Python 3.12, Java 17 (required by Spark) and uv.
+# Pipeline runner: Python 3.12, Java 17 (required by Spark), uv and make.
 # Bookworm (Debian 12) is pinned because it still ships OpenJDK 17.
 FROM python:3.12-slim-bookworm
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends openjdk-17-jre-headless \
+    && apt-get install -y --no-install-recommends openjdk-17-jre-headless make \
     && rm -rf /var/lib/apt/lists/*
 
 # PostgreSQL JDBC driver: Spark needs it to write to the warehouse. The
